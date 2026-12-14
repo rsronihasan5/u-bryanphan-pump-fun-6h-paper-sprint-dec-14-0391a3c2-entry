@@ -17,29 +17,23 @@ const LAMPORTS = 1_000_000_000;
 
 // ---- tunable parameters (chosen on the dev window, plateau-checked) ----
 const P = {
-  windowSlots: 220,          // recent-flow lookback (~90s)
-  minRealSol: 4,             // liquidity floor for a main entry
-  maxRealSol: 78,            // avoid near-graduation coins
-  minNetFlowSol: 1.6,        // net buy flow in window
-  minBuyRatio: 0.68,         // buy share of window volume
-  minBuyers: 7,              // distinct buyers in window
-  minTrades: 10,
-  minMomentum: 0.04,         // price change over window
-  maxMomentum: 0.85,
-  ticketSol: 0.45,           // target ticket (capped by 1% of real reserve)
-  maxPositionSol: 1.6,       // max cost basis per coin
-  pyramidEverySlots: 90,
-  takeProfit: 0.55,
-  stopLoss: -0.20,
-  trailActivate: 0.18,
-  trailGiveback: 0.13,
-  maxHoldSlots: 2600,        // ~17 min
-  stallSlots: 500,           // no crowd flow for this long while flat-ish
-  fillerTarget: 30,          // round trips to guarantee (guardrail is 20)
+  windowSlots: 220,
+  minRealSol: 6,
+  maxRealSol: 75,
+  ticketSol: 0.6,
+  maxPositionSol: 2.0,
+  pyramidEverySlots: 45,
+  takeProfit: 0.28,
+  stopLoss: -0.11,
+  trailActivate: 0.10,
+  trailGiveback: 0.07,
+  maxHoldSlots: 700,
+  stallSlots: 300,
+  fillerTarget: 30,
   fillerSol: 0.012,
   fillerHoldSlots: 40,
-  cooldownSlots: 900,        // per-coin re-entry cooldown after an exit
-  maxConcurrentMain: 4,      // keep one slot free for fillers
+  cooldownSlots: 600,
+  maxConcurrentMain: 4,
 };
 
 type Trade = { slot: number; sol: number; buy: boolean; user: string };
@@ -54,6 +48,7 @@ type Coin = {
   trades: Trade[];           // pruned to a bit beyond the window
   priceHist: { slot: number; price: number }[];
   complete: boolean;
+  peakPrice: number;
 };
 type Pos = {
   mint: string;
@@ -86,14 +81,14 @@ function upsertCoin(mint: string, slot: number): Coin {
   let c = coins.get(mint);
   if (!c) {
     c = { mint, realSol: 0, virtSol: 0, virtTok: 0, price: 0, lastSlot: slot,
-          firstSlot: slot, trades: [], priceHist: [], complete: false };
+          firstSlot: slot, trades: [], priceHist: [], complete: false, peakPrice: 0 };
     coins.set(mint, c);
   }
   return c;
 }
 
-function windowStats(c: Coin, slot: number) {
-  const from = slot - P.windowSlots;
+function windowStats(c: Coin, slot: number, win: number = P.windowSlots) {
+  const from = slot - win;
   let buySol = 0, sellSol = 0, trades = 0;
   const buyers = new Set<string>();
   for (const t of c.trades) {
@@ -174,15 +169,15 @@ function decide(slot: number): Order[] {
     const ret = pos.costSol > 0 ? value / pos.costSol - 1 : 0;
     const peakRet = pos.costSol > 0 && pos.tokens > 0
       ? (pos.peakPrice * pos.tokens * 0.985) / pos.costSol - 1 : 0;
-    const st = windowStats(c, slot);
+    const st = windowStats(c, slot, 50);
     let exit = false;
     if (c.complete) exit = true;
     else if (ret >= P.takeProfit) exit = true;
     else if (ret <= P.stopLoss) exit = true;
     else if (peakRet >= P.trailActivate && ret <= peakRet - P.trailGiveback) exit = true;
-    else if (age > 300 && st.net < -0.8 && st.ratio < 0.35) exit = true;
+    else if (age > 60 && st.net < -0.5 && st.ratio < 0.35) exit = true;
     else if (age >= P.maxHoldSlots) exit = true;
-    else if (age >= P.stallSlots && Math.abs(ret) < 0.04 && st.net < 0.25) exit = true;
+    else if (age >= P.stallSlots && Math.abs(ret) < 0.03 && st.net < 0.15) exit = true;
     if (exit && orders.length < 16) {
       orders.push(sellOrder(pos.mint, pos.tokens, 1200));
       pendingSell.add(pos.mint);
@@ -235,16 +230,21 @@ function decide(slot: number): Order[] {
         if (slot - pos!.lastBuySlot < P.pyramidEverySlots) continue;
         if (pos!.costSol >= P.maxPositionSol) continue;
         const ret = pos!.costSol > 0 ? markValueSol(pos!) / pos!.costSol - 1 : 0;
-        if (ret < -0.05) continue; // never average down
+        if (ret < 0.03) continue; // pyramid only into strength
       }
-      const st = windowStats(c, slot);
-      if (st.net < P.minNetFlowSol) continue;
-      if (st.ratio < P.minBuyRatio) continue;
-      if (st.buyers < P.minBuyers) continue;
-      if (st.trades < P.minTrades) continue;
-      if (st.momentum < P.minMomentum || st.momentum > P.maxMomentum) continue;
-      const score = st.net * (0.5 + st.ratio) * Math.min(2, st.buyers / 10)
-        * (1 - Math.max(0, st.momentum - 0.35));
+      const st50 = windowStats(c, slot, 50);
+      const st220 = windowStats(c, slot, 220);
+      const ddPeak = c.peakPrice > 0 ? c.price / c.peakPrice - 1 : 0;
+      const breakout = ddPeak >= -0.10 && st50.net >= 0.35 && st50.ratio >= 0.62
+        && st50.buyers >= 4 && st220.momentum >= -0.05 && st220.momentum <= 0.60
+        && st50.momentum <= 0.35;
+      const bounce = ddPeak <= -0.38 && st50.net >= 0.30 && st50.ratio >= 0.62
+        && st50.buyers >= 4 && st220.momentum <= 0.15;
+      const accum = Math.abs(st220.momentum) <= 0.05 && st50.net >= 0.50
+        && st50.ratio >= 0.65 && st50.buyers >= 5 && c.realSol >= 8;
+      if (!breakout && !bounce && !accum) continue;
+      const score = st50.net * (0.5 + st50.ratio) * Math.min(2, st50.buyers / 8)
+        * (breakout ? 1.2 : bounce ? 1.0 : 0.9);
       candidates.push({ c, score, pyramid });
     }
     candidates.sort((a, b) => b.score - a.score || (a.c.mint < b.c.mint ? -1 : 1));
@@ -276,6 +276,7 @@ function onBatch(msg: any): Order[] {
       c.virtSol = Number(ev.virtual_sol_reserves) / LAMPORTS;
       c.virtTok = Number(ev.virtual_token_reserves);
       c.price = priceOf(c);
+      if (c.price > c.peakPrice) c.peakPrice = c.price;
       c.lastSlot = ev.slot ?? slot;
       c.trades.push({ slot: ev.slot ?? slot,
                       sol: Number(ev.sol_amount) / LAMPORTS,
@@ -297,6 +298,7 @@ function onBatch(msg: any): Order[] {
       c.virtSol = Number(ev.virtual_sol_reserves) / LAMPORTS;
       c.virtTok = Number(ev.virtual_token_reserves);
       c.price = priceOf(c);
+      if (c.price > c.peakPrice) c.peakPrice = c.price;
       c.lastSlot = ev.slot ?? slot;
     } else if (ev.event === "CompleteEvent") {
       const c = upsertCoin(ev.mint, ev.slot ?? slot);

@@ -2,14 +2,16 @@
 // Protocol agent-fun/replay/v2: hello / batch (events, marks, fills, account,
 // slot) in on stdin, one reply {type:"reply",seq,orders} per batch on stdout.
 //
-// Strategy: crowd-confirmed momentum on the bonding curve. A coin must show
-// sustained net buying from many distinct wallets over a recent slot window,
-// with price rising but not vertical, and enough real SOL reserve that the
-// 1%-of-real-reserve order cap still allows a meaningful ticket. Positions
-// pyramid while the crowd keeps buying, and exit on take-profit, stop-loss,
-// trailing stop, flow reversal, stall, or age. Small filler round trips on
-// liquid coins guarantee the >=20-coin guardrail with margin even in a quiet
-// window. An equity drawdown guard shrinks tickets after losses.
+// Strategy: wake-up entries. An event study on the dev window showed crowd
+// momentum is toxic (coins keep falling after a busy run-up), while a coin
+// observed quiet for 550+ slots -- almost no trades, essentially no sells --
+// that suddenly takes >=1 SOL of net buying in 25 slots, deep below its peak
+// or with a large real reserve, tends to keep rising for hours. Tickets are
+// capped by the 1%-of-real-reserve order cap; positions pyramid only into
+// strength up to 0.8 SOL and exit on take-profit, stop-loss, trailing stop,
+// flow reversal, stall, or age. Small filler round trips on liquid coins
+// guarantee the >=20-coin guardrail with margin even in a quiet window. An
+// equity drawdown guard shrinks tickets after losses.
 
 import { createInterface } from "node:readline";
 
@@ -21,18 +23,18 @@ const P = {
   minRealSol: 8,
   maxRealSol: 75,
   ticketSol: 0.8,
-  maxPositionSol: 2.2,
+  maxPositionSol: 0.8,
   pyramidEverySlots: 40,
-  takeProfit: 0.35,
+  takeProfit: 0.70,
   stopLoss: -0.12,
   trailActivate: 0.12,
-  trailGiveback: 0.08,
+  trailGiveback: 0.12,
   maxHoldSlots: 1500,
   stallSlots: 500,
   fillerTarget: 30,
   fillerSol: 0.012,
   fillerHoldSlots: 40,
-  cooldownSlots: 1500,
+  cooldownSlots: 4000,
   maxConcurrentMain: 4,
 };
 
@@ -241,8 +243,8 @@ function decide(slot: number): Order[] {
       // no sells) that suddenly takes fresh net buying. Event study on the
       // dev window: this regime, unlike crowd momentum, keeps rising.
       const knownAge = slot - c.firstSlot;
-      const wake = knownAge >= 550 && st550.trades <= 4 && st550.ratio >= 0.99
-        && st25.net >= 0.4 && st220.buyers <= 3
+      const wake = knownAge >= 550 && st550.trades <= 6 && st550.ratio >= 0.95
+        && st25.net >= 1.0 && st220.buyers <= 3
         && (ddPeak <= -0.25 || c.realSol >= 15);
       // Pyramid only while the wake-up crowd is still arriving.
       const pyramidOk = pyramid && st50.net > 0 && st50.ratio >= 0.55;

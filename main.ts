@@ -18,21 +18,21 @@ const LAMPORTS = 1_000_000_000;
 // ---- tunable parameters (chosen on the dev window, plateau-checked) ----
 const P = {
   windowSlots: 220,
-  minRealSol: 6,
+  minRealSol: 8,
   maxRealSol: 75,
-  ticketSol: 0.6,
-  maxPositionSol: 2.0,
-  pyramidEverySlots: 45,
-  takeProfit: 0.28,
-  stopLoss: -0.11,
-  trailActivate: 0.10,
-  trailGiveback: 0.07,
-  maxHoldSlots: 700,
-  stallSlots: 300,
+  ticketSol: 0.8,
+  maxPositionSol: 2.2,
+  pyramidEverySlots: 40,
+  takeProfit: 0.35,
+  stopLoss: -0.12,
+  trailActivate: 0.12,
+  trailGiveback: 0.08,
+  maxHoldSlots: 1500,
+  stallSlots: 500,
   fillerTarget: 30,
   fillerSol: 0.012,
   fillerHoldSlots: 40,
-  cooldownSlots: 600,
+  cooldownSlots: 1500,
   maxConcurrentMain: 4,
 };
 
@@ -177,7 +177,7 @@ function decide(slot: number): Order[] {
     else if (peakRet >= P.trailActivate && ret <= peakRet - P.trailGiveback) exit = true;
     else if (age > 60 && st.net < -0.5 && st.ratio < 0.35) exit = true;
     else if (age >= P.maxHoldSlots) exit = true;
-    else if (age >= P.stallSlots && Math.abs(ret) < 0.03 && st.net < 0.15) exit = true;
+    else if (age >= P.stallSlots && ret < 0 && st.net <= 0) exit = true;
     if (exit && orders.length < 16) {
       orders.push(sellOrder(pos.mint, pos.tokens, 1200));
       pendingSell.add(pos.mint);
@@ -230,21 +230,25 @@ function decide(slot: number): Order[] {
         if (slot - pos!.lastBuySlot < P.pyramidEverySlots) continue;
         if (pos!.costSol >= P.maxPositionSol) continue;
         const ret = pos!.costSol > 0 ? markValueSol(pos!) / pos!.costSol - 1 : 0;
-        if (ret < 0.03) continue; // pyramid only into strength
+        if (ret < 0.04) continue; // pyramid only into strength
       }
+      const st25 = windowStats(c, slot, 25);
       const st50 = windowStats(c, slot, 50);
       const st220 = windowStats(c, slot, 220);
+      const st550 = windowStats(c, slot, 550);
       const ddPeak = c.peakPrice > 0 ? c.price / c.peakPrice - 1 : 0;
-      const breakout = ddPeak >= -0.10 && st50.net >= 0.35 && st50.ratio >= 0.62
-        && st50.buyers >= 4 && st220.momentum >= -0.05 && st220.momentum <= 0.60
-        && st50.momentum <= 0.35;
-      const bounce = ddPeak <= -0.38 && st50.net >= 0.30 && st50.ratio >= 0.62
-        && st50.buyers >= 4 && st220.momentum <= 0.15;
-      const accum = Math.abs(st220.momentum) <= 0.05 && st50.net >= 0.50
-        && st50.ratio >= 0.65 && st50.buyers >= 5 && c.realSol >= 8;
-      if (!breakout && !bounce && !accum) continue;
-      const score = st50.net * (0.5 + st50.ratio) * Math.min(2, st50.buyers / 8)
-        * (breakout ? 1.2 : bounce ? 1.0 : 0.9);
+      // Wake-up: a coin observed quiet for 550+ slots (almost no trades,
+      // no sells) that suddenly takes fresh net buying. Event study on the
+      // dev window: this regime, unlike crowd momentum, keeps rising.
+      const knownAge = slot - c.firstSlot;
+      const wake = knownAge >= 550 && st550.trades <= 4 && st550.ratio >= 0.99
+        && st25.net >= 0.4 && st220.buyers <= 3
+        && (ddPeak <= -0.25 || c.realSol >= 15);
+      // Pyramid only while the wake-up crowd is still arriving.
+      const pyramidOk = pyramid && st50.net > 0 && st50.ratio >= 0.55;
+      if (!wake && !pyramidOk) continue;
+      const score = st25.net * (1 + Math.min(1, -ddPeak))
+        * Math.min(2, c.realSol / 25);
       candidates.push({ c, score, pyramid });
     }
     candidates.sort((a, b) => b.score - a.score || (a.c.mint < b.c.mint ? -1 : 1));
@@ -281,8 +285,8 @@ function onBatch(msg: any): Order[] {
       c.trades.push({ slot: ev.slot ?? slot,
                       sol: Number(ev.sol_amount) / LAMPORTS,
                       buy: !!ev.is_buy, user: String(ev.user) });
-      if (c.trades.length > 400) {
-        const from = slot - P.windowSlots - 50;
+      if (c.trades.length > 60) {
+        const from = slot - 700;
         c.trades = c.trades.filter((t) => t.slot >= from);
       }
       const last = c.priceHist[c.priceHist.length - 1];
